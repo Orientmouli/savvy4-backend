@@ -1,0 +1,39 @@
+import io
+
+import numpy as np
+import soundfile as sf
+from fastapi.testclient import TestClient
+
+from app.main import app
+
+client = TestClient(app)
+
+
+def _synthetic_wav_bytes():
+    sr = 22050
+    t = np.arange(int(sr * 2.0)) / sr
+    y = (0.3 * np.sin(2 * np.pi * 220.0 * t)).astype(np.float32)
+    buf = io.BytesIO()
+    sf.write(buf, y, sr, format="WAV")
+    buf.seek(0)
+    return buf
+
+
+def test_health():
+    resp = client.get("/health")
+    assert resp.status_code == 200
+    assert resp.json() == {"status": "ok"}
+
+
+def test_analyze_endpoint_returns_full_shape_without_audd_key():
+    # No AUDD_API_TOKEN set in the test environment - song ID should
+    # degrade gracefully (found=False + a reason), not crash the request.
+    wav = _synthetic_wav_bytes()
+    resp = client.post("/analyze", files={"file": ("clip.wav", wav, "audio/wav")})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["song"]["found"] is False
+    assert "AudD" in body["song"]["debug_reason"]
+    assert body["tonic_hz"] > 0
+    assert "raga" in body and "name" in body["raga"]
+    assert isinstance(body["notes"], list)

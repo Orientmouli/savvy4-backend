@@ -1,0 +1,16 @@
+fastapi>=0.165
+uvicorn[standard]>=0.55
+python-multipart>=0.0.34
+pydantic>=2.14
+requests>=2.34
+numpy>=2.4
+scipy>=1.17
+librosa>=0.11
+soundfile>=0.14
+
+# Melody/vocal isolation. Heavy (pulls in PyTorch). Not installed in local
+# dev/test by default - see README "Local development" section. Required
+# on the deployed backend for real cinema-song mixes to work well.
+demucs>=4.0.1; python_version >= "3.9"
+
+pytest>=9.0
