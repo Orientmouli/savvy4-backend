@@ -1,9 +1,12 @@
 """Wires the whole analysis chain together for one uploaded clip."""
 
+import os
+
 import librosa
 import numpy as np
 
 from app.audio.beat import track_beats
+from app.audio.decode import decode_to_wav
 from app.audio.pitch import track_pitch
 from app.audio.separation import isolate_melody
 from app.audio.swara import name_notes, segment_raw_notes
@@ -37,7 +40,12 @@ class AnalysisResult:
 def analyze_clip(file_path: str, song_title: str | None = None):
     warnings: list[str] = []
 
-    y, sr = librosa.load(file_path, sr=None, mono=True, duration=MAX_CLIP_SECONDS)
+    wav_path = decode_to_wav(file_path, MAX_CLIP_SECONDS)
+    try:
+        y, sr = librosa.load(wav_path, sr=None, mono=True)
+    finally:
+        os.remove(wav_path)
+
     if len(y) < sr * 1.5:
         warnings.append("Clip is very short - results may be unreliable. Aim for 10-15 seconds.")
 

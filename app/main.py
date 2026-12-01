@@ -3,6 +3,7 @@ import tempfile
 from pathlib import Path
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 
 from app.audio.pipeline import analyze_clip
 from app.network.audd import identify_song
@@ -27,10 +28,12 @@ async def analyze(file: UploadFile = File(...)):
         tmp_path = tmp.name
 
     try:
-        song = identify_song(tmp_path)
+        song = await run_in_threadpool(identify_song, tmp_path)
 
         try:
-            result = analyze_clip(tmp_path, song_title=song.title if song.found else None)
+            result = await run_in_threadpool(
+                analyze_clip, tmp_path, song.title if song.found else None
+            )
         except Exception:
             logger.exception("Audio analysis failed for %s", file.filename)
             raise HTTPException(status_code=422, detail="Could not analyze this clip's audio.")
