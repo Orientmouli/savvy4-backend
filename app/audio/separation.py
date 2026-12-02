@@ -22,10 +22,14 @@ _demucs_available: bool | None = None
 
 # Demucs's own segment= parameter was not enough by itself to bound this
 # server's memory use on a real ~90-150s capture (still OOM'd a 2GB
-# instance twice). Chunking the audio ourselves, one bounded piece at a
-# time with an explicit gc.collect() between pieces, is the version of
-# this that's actually guaranteed not to scale with total clip length.
-CHUNK_SECONDS = 20
+# instance twice, even with segment=10 set). Chunking the audio ourselves
+# BEFORE it ever reaches Demucs, one bounded piece at a time with an
+# explicit gc.collect() between pieces, is the version of this that's
+# actually guaranteed not to scale with total clip length regardless of
+# whether Demucs's own internal segment handling is doing anything.
+# htdemucs's native training segment is ~7.8s - staying at/under that is
+# also the most model-appropriate chunk size, not just the safest one.
+CHUNK_SECONDS = 8
 
 
 def _check_demucs() -> bool:
@@ -53,7 +57,7 @@ def isolate_melody(y: np.ndarray, sr: int) -> tuple[np.ndarray, int]:
         from demucs.api import Separator
 
         torch.set_num_threads(1)  # predictable, lower peak memory over parallelism
-        separator = Separator(model="htdemucs", segment=10, jobs=0, shifts=1)
+        separator = Separator(model="htdemucs", segment=8, jobs=0, shifts=1)
         samplerate = separator.samplerate
 
         chunk_len = int(CHUNK_SECONDS * sr)
