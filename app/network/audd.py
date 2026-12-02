@@ -1,11 +1,19 @@
 """Song identification via AudD.io (same service/key SAVVY3 used, now
 called server-side so the API key never ships inside the APK)."""
 
+import os
 from dataclasses import dataclass
 
 import requests
 
+from app.audio.decode import decode_to_wav
 from app.config import AUDD_API_TOKEN, AUDD_RECOGNIZE_URL
+
+# AudD's own free-tier limit is 10MB, and it recommends no more than 12s
+# ("usually it takes less than one megabyte"). A full-song capture (up
+# to 300s) sent whole was rejected outright with a "file is too big"
+# error - identification only ever needed a short snippet anyway.
+AUDD_SNIPPET_SECONDS = 12
 
 
 @dataclass
@@ -22,7 +30,12 @@ def identify_song(file_path: str) -> SongResult:
         return SongResult(found=False, debug_reason="No AudD API key configured on the server.")
 
     try:
-        with open(file_path, "rb") as f:
+        snippet_path = decode_to_wav(file_path, AUDD_SNIPPET_SECONDS)
+    except Exception as e:
+        return SongResult(found=False, debug_reason=f"Could not prepare audio for song ID: {e}")
+
+    try:
+        with open(snippet_path, "rb") as f:
             response = requests.post(
                 AUDD_RECOGNIZE_URL,
                 data={"api_token": AUDD_API_TOKEN, "return": "apple_music,spotify"},
@@ -31,6 +44,8 @@ def identify_song(file_path: str) -> SongResult:
             )
     except requests.RequestException as e:
         return SongResult(found=False, debug_reason=f"Network error contacting AudD: {e}")
+    finally:
+        os.remove(snippet_path)
 
     if response.status_code != 200:
         return SongResult(found=False, debug_reason=f"AudD server error (HTTP {response.status_code}).")
