@@ -20,16 +20,14 @@ logger = logging.getLogger(__name__)
 
 _demucs_available: bool | None = None
 
-# Demucs's own segment= parameter was not enough by itself to bound this
-# server's memory use on a real ~90-150s capture (still OOM'd a 2GB
-# instance twice, even with segment=10 set). Chunking the audio ourselves
-# BEFORE it ever reaches Demucs, one bounded piece at a time with an
-# explicit gc.collect() between pieces, is the version of this that's
-# actually guaranteed not to scale with total clip length regardless of
-# whether Demucs's own internal segment handling is doing anything.
-# htdemucs's native training segment is ~7.8s - staying at/under that is
-# also the most model-appropriate chunk size, not just the safest one.
-CHUNK_SECONDS = 8
+# Demucs's own internal chunking (split=True, the default) does not bound
+# total memory - apply_model submits every chunk as a future before
+# consuming any result, and allocates full-length output arrays. A real
+# ~90-150s capture OOM'd this server's 2GB instance when fed to Demucs
+# in one call. Chunking the audio ourselves first, one bounded piece at
+# a time with an explicit gc.collect() between pieces, is what actually
+# bounds memory regardless of total clip length.
+CHUNK_SECONDS = 20
 
 
 def _check_demucs() -> bool:
@@ -53,28 +51,36 @@ def isolate_melody(y: np.ndarray, sr: int) -> tuple[np.ndarray, int]:
     vocal/melody line, or a best-effort fallback if Demucs isn't
     available."""
     if _check_demucs():
+        import librosa
         import torch
         from demucs.api import Separator
 
         torch.set_num_threads(1)  # predictable, lower peak memory over parallelism
-        separator = Separator(model="htdemucs", segment=8, jobs=0, shifts=1)
-        samplerate = separator.samplerate
+        # Deliberately NOT passing segment= here: overriding it to a
+        # value that doesn't match the model's own native segment (the
+        # htdemucs model used here is natively trained at ~7.8s) breaks
+        # an internal .view() reshape in its forward pass with a
+        # RuntimeError - confirmed in production logs. Leaving it unset
+        # lets split=True (the default) chunk safely with the model's
+        # own correct segment length instead.
+        separator = Separator(model="htdemucs", jobs=0, shifts=1)
+        samplerate = separator.samplerate  # the model's native rate (44100Hz)
 
-        chunk_len = int(CHUNK_SECONDS * sr)
-        original_len = len(y)
-        # htdemucs's forward pass reshapes its input assuming an exact
-        # multiple of the segment length in samples - a short/irregular
-        # last chunk (or a clip shorter than one chunk, like the startup
-        # warm-up clip) crashes with a RuntimeError from that reshape.
-        # Padding with silence up to the next full chunk boundary avoids
-        # that; the padding-derived tail is trimmed back off afterward.
-        pad_len = (-original_len) % chunk_len
-        y_padded = np.concatenate([y, np.zeros(pad_len, dtype=y.dtype)]) if pad_len else y
+        # Demucs does NOT resample internally - unlike it says in its own
+        # docs, there is no resampling in forward(). Without this, audio
+        # at any rate other than the model's native rate gets silently
+        # treated as if it already were, corrupting pitch and tempo
+        # (e.g. our 22050Hz clips were effectively being read as if they
+        # were half-speed 44100Hz audio). Resample ourselves first.
+        y_native = librosa.resample(y, orig_sr=sr, target_sr=samplerate) if sr != samplerate else y
 
+        chunk_len = int(CHUNK_SECONDS * samplerate)
         melody_chunks: list[np.ndarray] = []
 
-        for start in range(0, len(y_padded), chunk_len):
-            chunk = y_padded[start:start + chunk_len]
+        for start in range(0, len(y_native), chunk_len):
+            chunk = y_native[start:start + chunk_len]
+            if len(chunk) == 0:
+                continue
             stereo = np.stack([chunk, chunk])
             wav_tensor = torch.from_numpy(stereo).float()
             with torch.inference_mode():
@@ -94,10 +100,6 @@ def isolate_melody(y: np.ndarray, sr: int) -> tuple[np.ndarray, int]:
         gc.collect()
 
         melody = np.concatenate(melody_chunks) if melody_chunks else np.zeros(0, dtype=np.float32)
-        # Trim the padding-derived tail back off, scaled to the model's
-        # output sample rate (which may differ from our input sr).
-        expected_len = int(round(original_len * samplerate / sr))
-        melody = melody[:expected_len]
         return melody, samplerate
 
     return _fallback_filter(y, sr), sr
