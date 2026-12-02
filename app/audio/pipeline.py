@@ -56,12 +56,28 @@ def analyze_clip(file_path: str, song_title: str | None = None):
     if msr != sr:
         melody = librosa.resample(melody, orig_sr=msr, target_sr=sr)
 
-    pitch_track = track_pitch(melody, sr)
-    voiced_fraction = float(np.mean(pitch_track.voiced)) if len(pitch_track.voiced) else 0.0
+    # Demucs is trained on clean studio mixes, not noisy re-recordings (a
+    # phone mic held up to a speaker: room reverb, speaker coloration,
+    # background noise). On that kind of input, separation can do more
+    # harm than good - so try pitch tracking on both the separated melody
+    # and the raw mix, and keep whichever actually has detectable pitch.
+    melody_track = track_pitch(melody, sr)
+    melody_voiced = float(np.mean(melody_track.voiced)) if len(melody_track.voiced) else 0.0
+
+    raw_track = track_pitch(y, sr)
+    raw_voiced = float(np.mean(raw_track.voiced)) if len(raw_track.voiced) else 0.0
+
+    if raw_voiced > melody_voiced:
+        pitch_track, voiced_fraction, pitch_source = raw_track, raw_voiced, "raw_mix"
+        beat_signal = y
+    else:
+        pitch_track, voiced_fraction, pitch_source = melody_track, melody_voiced, "separated_melody"
+        beat_signal = melody
+
     if not np.any(pitch_track.voiced):
         warnings.append("No clear melodic pitch detected - try a clip with a single clear voice/lead instrument.")
 
-    beat_grid = track_beats(melody, sr)
+    beat_grid = track_beats(beat_signal, sr)
     tonic = detect_tonic(pitch_track)
 
     raw_notes = segment_raw_notes(pitch_track, tonic.freq_hz)
@@ -69,8 +85,9 @@ def analyze_clip(file_path: str, song_title: str | None = None):
     durations = [n.end_time - n.start_time for n in raw_notes]
 
     logger.info(
-        "pipeline diagnostics: clip=%.1fs voiced_fraction=%.2f raw_notes=%d tonic_hz=%.1f tempo_bpm=%.1f",
-        len(y) / sr, voiced_fraction, len(raw_notes), tonic.freq_hz, beat_grid.tempo_bpm,
+        "pipeline diagnostics: clip=%.1fs pitch_source=%s melody_voiced=%.2f raw_voiced=%.2f "
+        "raw_notes=%d tonic_hz=%.1f tempo_bpm=%.1f",
+        len(y) / sr, pitch_source, melody_voiced, raw_voiced, len(raw_notes), tonic.freq_hz, beat_grid.tempo_bpm,
     )
 
     raga_result = identify_raga(offsets, durations, song_title)
