@@ -20,6 +20,12 @@ from app.raga.ragas import RAGA_DB
 
 NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
+# Above this, skip the extra raw-mix pitch-tracking pass (see below) - it
+# exists for short, noisy mic-near-speaker recordings, and doubling pYIN's
+# memory/CPU cost over several minutes of a clean full-song capture isn't
+# worth it (memory is already tight running Demucs on a long clip).
+RAW_FALLBACK_MAX_SECONDS = 30
+
 
 def _tonic_hint(freq_hz: float) -> str:
     midi = 69 + 12 * np.log2(freq_hz / 440.0)
@@ -59,15 +65,20 @@ def analyze_clip(file_path: str, song_title: str | None = None):
     # Demucs is trained on clean studio mixes, not noisy re-recordings (a
     # phone mic held up to a speaker: room reverb, speaker coloration,
     # background noise). On that kind of input, separation can do more
-    # harm than good - so try pitch tracking on both the separated melody
-    # and the raw mix, and keep whichever actually has detectable pitch.
+    # harm than good - so for short clips, try pitch tracking on both the
+    # separated melody and the raw mix, and keep whichever actually has
+    # detectable pitch. Skipped for long clips (see RAW_FALLBACK_MAX_SECONDS).
     melody_track = track_pitch(melody, sr)
     melody_voiced = float(np.mean(melody_track.voiced)) if len(melody_track.voiced) else 0.0
 
-    raw_track = track_pitch(y, sr)
-    raw_voiced = float(np.mean(raw_track.voiced)) if len(raw_track.voiced) else 0.0
+    clip_seconds = len(y) / sr
+    if clip_seconds <= RAW_FALLBACK_MAX_SECONDS:
+        raw_track = track_pitch(y, sr)
+        raw_voiced = float(np.mean(raw_track.voiced)) if len(raw_track.voiced) else 0.0
+    else:
+        raw_track, raw_voiced = None, -1.0
 
-    if raw_voiced > melody_voiced:
+    if raw_track is not None and raw_voiced > melody_voiced:
         pitch_track, voiced_fraction, pitch_source = raw_track, raw_voiced, "raw_mix"
         beat_signal = y
     else:
