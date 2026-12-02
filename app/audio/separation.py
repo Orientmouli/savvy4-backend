@@ -11,6 +11,7 @@ results on a real polyphonic cinema-song mix degrade towards SAVVY3's
 original quality, because there's no other separation stage.
 """
 
+import gc
 import logging
 
 import numpy as np
@@ -18,6 +19,13 @@ import numpy as np
 logger = logging.getLogger(__name__)
 
 _demucs_available: bool | None = None
+
+# Demucs's own segment= parameter was not enough by itself to bound this
+# server's memory use on a real ~90-150s capture (still OOM'd a 2GB
+# instance twice). Chunking the audio ourselves, one bounded piece at a
+# time with an explicit gc.collect() between pieces, is the version of
+# this that's actually guaranteed not to scale with total clip length.
+CHUNK_SECONDS = 20
 
 
 def _check_demucs() -> bool:
@@ -44,25 +52,34 @@ def isolate_melody(y: np.ndarray, sr: int) -> tuple[np.ndarray, int]:
         import torch
         from demucs.api import Separator
 
-        # segment=10: forces Demucs to split long audio into bounded
-        # 10s chunks internally (split=True is the default, but leaving
-        # segment=None lets it fall back to an unbounded/CLI-only
-        # default). A ~93s real capture OOM'd the whole process on this
-        # server's 2GB RAM without this - a 3-5 minute full-song capture
-        # would be far worse. jobs=0/shifts=1 keep this to one pass with
-        # no extra parallel-worker memory cost.
+        torch.set_num_threads(1)  # predictable, lower peak memory over parallelism
         separator = Separator(model="htdemucs", segment=10, jobs=0, shifts=1)
-        stereo = np.stack([y, y]) if y.ndim == 1 else y
-        wav_tensor = torch.from_numpy(stereo).float()
-        _origin, separated = separator.separate_tensor(wav_tensor)
-        # "vocals" alone misses purely instrumental passages (common in
-        # Ilaiyaraaja-style arrangements, and the whole point of this app
-        # is also transcribing a lead instrument's line, not just singing).
-        # "other" carries lead instrumental melody; drums/bass are dropped
-        # since they only add noise for pitch tracking.
-        melody = (separated["vocals"] + separated["other"]).mean(dim=0).numpy()
         samplerate = separator.samplerate
-        del wav_tensor, _origin, separated, separator
+
+        chunk_len = int(CHUNK_SECONDS * sr)
+        melody_chunks: list[np.ndarray] = []
+
+        for start in range(0, len(y), chunk_len):
+            chunk = y[start:start + chunk_len]
+            stereo = np.stack([chunk, chunk])
+            wav_tensor = torch.from_numpy(stereo).float()
+            with torch.inference_mode():
+                _origin, separated = separator.separate_tensor(wav_tensor)
+            # "vocals" alone misses purely instrumental passages (common
+            # in Ilaiyaraaja-style arrangements, and the whole point of
+            # this app is also transcribing a lead instrument's line, not
+            # just singing). "other" carries lead instrumental melody;
+            # drums/bass are dropped since they only add pitch-tracking noise.
+            melody_chunk = (separated["vocals"] + separated["other"]).mean(dim=0).numpy()
+            melody_chunks.append(melody_chunk)
+
+            del wav_tensor, _origin, separated, chunk, stereo, melody_chunk
+            gc.collect()
+
+        del separator
+        gc.collect()
+
+        melody = np.concatenate(melody_chunks) if melody_chunks else np.zeros(0, dtype=np.float32)
         return melody, samplerate
 
     return _fallback_filter(y, sr), sr
