@@ -61,10 +61,20 @@ def isolate_melody(y: np.ndarray, sr: int) -> tuple[np.ndarray, int]:
         samplerate = separator.samplerate
 
         chunk_len = int(CHUNK_SECONDS * sr)
+        original_len = len(y)
+        # htdemucs's forward pass reshapes its input assuming an exact
+        # multiple of the segment length in samples - a short/irregular
+        # last chunk (or a clip shorter than one chunk, like the startup
+        # warm-up clip) crashes with a RuntimeError from that reshape.
+        # Padding with silence up to the next full chunk boundary avoids
+        # that; the padding-derived tail is trimmed back off afterward.
+        pad_len = (-original_len) % chunk_len
+        y_padded = np.concatenate([y, np.zeros(pad_len, dtype=y.dtype)]) if pad_len else y
+
         melody_chunks: list[np.ndarray] = []
 
-        for start in range(0, len(y), chunk_len):
-            chunk = y[start:start + chunk_len]
+        for start in range(0, len(y_padded), chunk_len):
+            chunk = y_padded[start:start + chunk_len]
             stereo = np.stack([chunk, chunk])
             wav_tensor = torch.from_numpy(stereo).float()
             with torch.inference_mode():
@@ -84,6 +94,10 @@ def isolate_melody(y: np.ndarray, sr: int) -> tuple[np.ndarray, int]:
         gc.collect()
 
         melody = np.concatenate(melody_chunks) if melody_chunks else np.zeros(0, dtype=np.float32)
+        # Trim the padding-derived tail back off, scaled to the model's
+        # output sample rate (which may differ from our input sr).
+        expected_len = int(round(original_len * samplerate / sr))
+        melody = melody[:expected_len]
         return melody, samplerate
 
     return _fallback_filter(y, sr), sr
