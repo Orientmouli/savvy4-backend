@@ -9,10 +9,22 @@ clip without it (see tests/test_pipeline_synthetic.py). On the deployed
 backend it MUST be installed (it's in requirements.txt) - without it,
 results on a real polyphonic cinema-song mix degrade towards SAVVY3's
 original quality, because there's no other separation stage.
+
+Each chunk of audio is separated in its own short-lived subprocess (see
+separate_chunk_worker.py) rather than in-process. Demucs/PyTorch's CPU
+memory does not fully release between repeated in-process calls - this
+server's memory graph showed a jagged step-wise climb across chunks that
+never returned to baseline, eventually crossing the 2GB limit on a real
+3+ minute capture even with small, correctly-bounded chunks. A fresh
+process per chunk means the OS fully reclaims everything when it exits,
+so nothing accumulates across a long clip's worth of chunks.
 """
 
-import gc
 import logging
+import os
+import subprocess
+import sys
+import tempfile
 
 import numpy as np
 
@@ -20,14 +32,9 @@ logger = logging.getLogger(__name__)
 
 _demucs_available: bool | None = None
 
-# Demucs's own internal chunking (split=True, the default) does not bound
-# total memory - apply_model submits every chunk as a future before
-# consuming any result, and allocates full-length output arrays. A real
-# ~90-150s capture OOM'd this server's 2GB instance when fed to Demucs
-# in one call. Chunking the audio ourselves first, one bounded piece at
-# a time with an explicit gc.collect() between pieces, is what actually
-# bounds memory regardless of total clip length.
 CHUNK_SECONDS = 20
+DEMUCS_NATIVE_SAMPLERATE = 44100  # htdemucs's fixed native rate
+WORKER_TIMEOUT_SECONDS = 120  # generous: model load + inference for one chunk
 
 
 def _check_demucs() -> bool:
@@ -46,32 +53,45 @@ def _check_demucs() -> bool:
     return _demucs_available
 
 
+def _separate_chunk_subprocess(chunk: np.ndarray, samplerate: int) -> np.ndarray:
+    import soundfile as sf
+
+    fd_in, in_path = tempfile.mkstemp(suffix=".wav")
+    os.close(fd_in)
+    out_path = in_path + ".out.wav"
+    try:
+        sf.write(in_path, chunk, samplerate)
+        result = subprocess.run(
+            [sys.executable, "-m", "app.audio.separate_chunk_worker", in_path, out_path],
+            capture_output=True,
+            timeout=WORKER_TIMEOUT_SECONDS,
+        )
+        if result.returncode != 0 or not os.path.exists(out_path):
+            logger.error(
+                "separate_chunk_worker failed (returncode=%s): %s",
+                result.returncode, result.stderr.decode(errors="replace")[-2000:],
+            )
+            raise RuntimeError("Melody separation subprocess failed for one chunk")
+        melody_chunk, _ = sf.read(out_path, dtype="float32")
+        return melody_chunk
+    finally:
+        for p in (in_path, out_path):
+            if os.path.exists(p):
+                os.remove(p)
+
+
 def isolate_melody(y: np.ndarray, sr: int) -> tuple[np.ndarray, int]:
     """Returns (mono_signal, sample_rate) of the isolated lead
     vocal/melody line, or a best-effort fallback if Demucs isn't
     available."""
     if _check_demucs():
         import librosa
-        import torch
-        from demucs.api import Separator
 
-        torch.set_num_threads(1)  # predictable, lower peak memory over parallelism
-        # Deliberately NOT passing segment= here: overriding it to a
-        # value that doesn't match the model's own native segment (the
-        # htdemucs model used here is natively trained at ~7.8s) breaks
-        # an internal .view() reshape in its forward pass with a
-        # RuntimeError - confirmed in production logs. Leaving it unset
-        # lets split=True (the default) chunk safely with the model's
-        # own correct segment length instead.
-        separator = Separator(model="htdemucs", jobs=0, shifts=1)
-        samplerate = separator.samplerate  # the model's native rate (44100Hz)
-
-        # Demucs does NOT resample internally - unlike it says in its own
-        # docs, there is no resampling in forward(). Without this, audio
-        # at any rate other than the model's native rate gets silently
-        # treated as if it already were, corrupting pitch and tempo
-        # (e.g. our 22050Hz clips were effectively being read as if they
-        # were half-speed 44100Hz audio). Resample ourselves first.
+        samplerate = DEMUCS_NATIVE_SAMPLERATE
+        # Demucs does NOT resample internally despite what its docs
+        # suggest - audio at any other rate gets silently treated as if
+        # it already were at the model's native rate, corrupting pitch
+        # and tempo. Resample ourselves first.
         y_native = librosa.resample(y, orig_sr=sr, target_sr=samplerate) if sr != samplerate else y
 
         chunk_len = int(CHUNK_SECONDS * samplerate)
@@ -81,23 +101,7 @@ def isolate_melody(y: np.ndarray, sr: int) -> tuple[np.ndarray, int]:
             chunk = y_native[start:start + chunk_len]
             if len(chunk) == 0:
                 continue
-            stereo = np.stack([chunk, chunk])
-            wav_tensor = torch.from_numpy(stereo).float()
-            with torch.inference_mode():
-                _origin, separated = separator.separate_tensor(wav_tensor)
-            # "vocals" alone misses purely instrumental passages (common
-            # in Ilaiyaraaja-style arrangements, and the whole point of
-            # this app is also transcribing a lead instrument's line, not
-            # just singing). "other" carries lead instrumental melody;
-            # drums/bass are dropped since they only add pitch-tracking noise.
-            melody_chunk = (separated["vocals"] + separated["other"]).mean(dim=0).numpy()
-            melody_chunks.append(melody_chunk)
-
-            del wav_tensor, _origin, separated, chunk, stereo, melody_chunk
-            gc.collect()
-
-        del separator
-        gc.collect()
+            melody_chunks.append(_separate_chunk_subprocess(chunk, samplerate))
 
         melody = np.concatenate(melody_chunks) if melody_chunks else np.zeros(0, dtype=np.float32)
         return melody, samplerate
