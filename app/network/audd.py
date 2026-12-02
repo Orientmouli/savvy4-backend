@@ -46,4 +46,7 @@ def identify_song(file_path: str) -> SongResult:
         )
     if body.get("status") == "success":
         return SongResult(found=False, debug_reason="Connected to AudD, but this clip isn't in its database.")
-    return SongResult(found=False, debug_reason=f"AudD returned an error: {body.get('status', 'unknown')}")
+
+    error = body.get("error") or {}
+    detail = error.get("error_message") or body.get("status", "unknown")
+    return SongResult(found=False, debug_reason=f"AudD returned an error: {detail}")

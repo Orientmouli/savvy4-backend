@@ -47,8 +47,13 @@ def isolate_melody(y: np.ndarray, sr: int) -> tuple[np.ndarray, int]:
         separator = Separator(model="htdemucs")
         stereo = np.stack([y, y]) if y.ndim == 1 else y
         _origin, separated = separator.separate_tensor(torch.from_numpy(stereo).float())
-        vocals = separated["vocals"].mean(dim=0).numpy()
-        return vocals, separator.samplerate
+        # "vocals" alone misses purely instrumental passages (common in
+        # Ilaiyaraaja-style arrangements, and the whole point of this app
+        # is also transcribing a lead instrument's line, not just singing).
+        # "other" carries lead instrumental melody; drums/bass are dropped
+        # since they only add noise for pitch tracking.
+        melody = (separated["vocals"] + separated["other"]).mean(dim=0).numpy()
+        return melody, separator.samplerate
 
     return _fallback_filter(y, sr), sr
 

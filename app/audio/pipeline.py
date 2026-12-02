@@ -1,9 +1,12 @@
 """Wires the whole analysis chain together for one uploaded clip."""
 
+import logging
 import os
 
 import librosa
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 from app.audio.beat import track_beats
 from app.audio.decode import decode_to_wav
@@ -54,6 +57,7 @@ def analyze_clip(file_path: str, song_title: str | None = None):
         melody = librosa.resample(melody, orig_sr=msr, target_sr=sr)
 
     pitch_track = track_pitch(melody, sr)
+    voiced_fraction = float(np.mean(pitch_track.voiced)) if len(pitch_track.voiced) else 0.0
     if not np.any(pitch_track.voiced):
         warnings.append("No clear melodic pitch detected - try a clip with a single clear voice/lead instrument.")
 
@@ -63,6 +67,11 @@ def analyze_clip(file_path: str, song_title: str | None = None):
     raw_notes = segment_raw_notes(pitch_track, tonic.freq_hz)
     offsets = [n.semitone_offset for n in raw_notes]
     durations = [n.end_time - n.start_time for n in raw_notes]
+
+    logger.info(
+        "pipeline diagnostics: clip=%.1fs voiced_fraction=%.2f raw_notes=%d tonic_hz=%.1f tempo_bpm=%.1f",
+        len(y) / sr, voiced_fraction, len(raw_notes), tonic.freq_hz, beat_grid.tempo_bpm,
+    )
 
     raga_result = identify_raga(offsets, durations, song_title)
     raga_entry = next((r for r in RAGA_DB if r.name == raga_result.name), None)
