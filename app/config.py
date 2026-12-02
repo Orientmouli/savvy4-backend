@@ -4,7 +4,9 @@ AUDD_API_TOKEN = os.environ.get("AUDD_API_TOKEN", "")
 AUDD_RECOGNIZE_URL = "https://api.audd.io/recognize"
 
 # Max clip length we actually analyze, even if a longer file is uploaded.
-MAX_CLIP_SECONDS = 15
+# Covers the quick 12-15s identify-only recording as well as a full-song
+# capture (most film songs run under 5 minutes).
+MAX_CLIP_SECONDS = 300
 
 # Default tala cycle length used purely for *display grouping* of the
 # swara sheet (how many beats per printed line/cycle). This is NOT full

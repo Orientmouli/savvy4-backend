@@ -33,3 +33,13 @@ class AnalyzeResponse(BaseModel):
     beats_per_cycle: int
     notes: list[NoteOut]
     warnings: list[str] = []
+
+
+class JobCreatedOut(BaseModel):
+    job_id: str
+
+
+class JobStatusOut(BaseModel):
+    status: str  # "pending" | "processing" | "done" | "failed"
+    result: AnalyzeResponse | None = None
+    error: str | None = None

@@ -1,4 +1,5 @@
 import io
+import time
 
 import numpy as np
 import soundfile as sf
@@ -37,3 +38,28 @@ def test_analyze_endpoint_returns_full_shape_without_audd_key():
     assert body["tonic_hz"] > 0
     assert "raga" in body and "name" in body["raga"]
     assert isinstance(body["notes"], list)
+
+
+def test_job_based_analyze_runs_to_completion():
+    wav = _synthetic_wav_bytes()
+    create_resp = client.post("/jobs/analyze", files={"file": ("clip.wav", wav, "audio/wav")})
+    assert create_resp.status_code == 200
+    job_id = create_resp.json()["job_id"]
+
+    status_body = None
+    for _ in range(40):
+        status_resp = client.get(f"/jobs/analyze/{job_id}")
+        assert status_resp.status_code == 200
+        status_body = status_resp.json()
+        if status_body["status"] in ("done", "failed"):
+            break
+        time.sleep(0.25)
+
+    assert status_body is not None
+    assert status_body["status"] == "done", status_body
+    assert status_body["result"]["tonic_hz"] > 0
+
+
+def test_unknown_job_id_returns_404():
+    resp = client.get("/jobs/analyze/not-a-real-job-id")
+    assert resp.status_code == 404

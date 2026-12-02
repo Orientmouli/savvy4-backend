@@ -7,8 +7,10 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
 
 from app.audio.pipeline import analyze_clip
+from app.jobs import create_job, get_job, run_analyze_job
 from app.network.audd import identify_song
-from app.schema import AnalyzeResponse, NoteOut, RagaOut, SongOut
+from app.response import build_analyze_response
+from app.schema import AnalyzeResponse, JobCreatedOut, JobStatusOut
 from app.warmup import warm_up_pipeline
 
 logging.basicConfig(level=logging.INFO)
@@ -47,25 +49,30 @@ async def analyze(file: UploadFile = File(...)):
             logger.exception("Audio analysis failed for %s", file.filename)
             raise HTTPException(status_code=422, detail="Could not analyze this clip's audio.")
 
-        return AnalyzeResponse(
-            song=SongOut(
-                found=song.found, title=song.title, artist=song.artist,
-                album=song.album, debug_reason=song.debug_reason,
-            ),
-            raga=RagaOut(
-                name=result.raga.name, confidence=result.raga.confidence,
-                source=result.raga.source, arohana=result.raga.arohana,
-                avarohana=result.raga.avarohana,
-            ),
-            tonic_hz=round(result.tonic_hz, 1),
-            tonic_note_hint=result.tonic_note_hint,
-            tempo_bpm=round(result.tempo_bpm, 1),
-            beats_per_cycle=result.beats_per_cycle,
-            notes=[
-                NoteOut(swara=n.swara, octave=n.octave, start_beat=n.start_beat, duration_beats=n.duration_beats)
-                for n in result.notes
-            ],
-            warnings=result.warnings,
-        )
+        return build_analyze_response(song, result)
     finally:
         Path(tmp_path).unlink(missing_ok=True)
+
+
+@app.post("/jobs/analyze", response_model=JobCreatedOut)
+async def create_analyze_job(file: UploadFile = File(...)):
+    """Starts a background analysis job for a longer (e.g. full-song,
+    several-minute) capture and returns immediately with a job id to
+    poll - a single synchronous request isn't practical once Demucs
+    separation on a multi-minute clip can take several minutes."""
+    suffix = Path(file.filename or "clip.wav").suffix or ".wav"
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+        tmp.write(await file.read())
+        tmp_path = tmp.name
+
+    job = create_job()
+    asyncio.create_task(run_in_threadpool(run_analyze_job, job.id, tmp_path))
+    return JobCreatedOut(job_id=job.id)
+
+
+@app.get("/jobs/analyze/{job_id}", response_model=JobStatusOut)
+async def get_analyze_job(job_id: str):
+    job = get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Unknown or expired job id")
+    return JobStatusOut(status=job.status, result=job.result, error=job.error)
