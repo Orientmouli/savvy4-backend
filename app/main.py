@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import tempfile
 from pathlib import Path
@@ -8,11 +9,19 @@ from fastapi.concurrency import run_in_threadpool
 from app.audio.pipeline import analyze_clip
 from app.network.audd import identify_song
 from app.schema import AnalyzeResponse, NoteOut, RagaOut, SongOut
+from app.warmup import warm_up_pipeline
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Savvy4 Carnatic Notation Backend")
+
+
+@app.on_event("startup")
+async def _start_warmup():
+    # Fire-and-forget: don't delay startup/health checks on this, but get
+    # the JIT warm-up done in the background before a real request needs it.
+    asyncio.create_task(run_in_threadpool(warm_up_pipeline))
 
 
 @app.get("/health")
