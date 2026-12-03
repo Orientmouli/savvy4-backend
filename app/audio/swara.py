@@ -93,8 +93,25 @@ def segment_raw_notes(track: PitchTrack, tonic_freq: float) -> list[RawNote]:
     # MIN_NOTE_SECONDS filter above *without* leaving a note behind, which
     # otherwise splits one genuine held note into two adjacent notes of
     # the same pitch with a tiny silent gap between them. Re-merge those.
+    rejoined = _rejoin_adjacent_same_pitch(merged)
+
+    # pYIN occasionally locks onto a harmonic/subharmonic for a short
+    # burst (most often right near its fmin floor) and reports a note a
+    # full octave away from the real pitch before snapping back - a
+    # genuine melodic register change holds for much longer than that.
+    # On a real polyphonic film-song mix (even after Demucs separation,
+    # which is never perfect) this was producing swara sheets with
+    # implausible octave jumps on nearly a third of all note-to-note
+    # transitions. Fold short-lived octave outliers back into whichever
+    # longer neighbour they actually belong to, then re-merge anything
+    # that collapses into an identical adjacent note as a result.
+    corrected = _correct_octave_outliers(rejoined)
+    return _rejoin_adjacent_same_pitch(corrected)
+
+
+def _rejoin_adjacent_same_pitch(notes: list[RawNote]) -> list[RawNote]:
     rejoined: list[RawNote] = []
-    for n in merged:
+    for n in notes:
         if (
             rejoined
             and rejoined[-1].semitone_offset == n.semitone_offset
@@ -105,6 +122,39 @@ def segment_raw_notes(track: PitchTrack, tonic_freq: float) -> list[RawNote]:
         else:
             rejoined.append(n)
     return rejoined
+
+
+# Above this duration, a note is treated as a real, deliberately-held
+# pitch rather than a tracker glitch - even one spanning a brief octave
+# excursion wouldn't get "corrected" away.
+MAX_OCTAVE_OUTLIER_SECONDS = 0.4
+
+
+def _correct_octave_outliers(notes: list[RawNote]) -> list[RawNote]:
+    """Snaps a short note's octave to match a longer neighbour's when the
+    two share a pitch class (same swara) exactly one octave apart - the
+    textbook signature of a pitch-tracker octave error, as opposed to a
+    real register change, which doesn't un-happen a few hundred ms later."""
+    if len(notes) < 2:
+        return notes
+
+    fixed = list(notes)
+    for i, cur in enumerate(fixed):
+        duration = cur.end_time - cur.start_time
+        if duration > MAX_OCTAVE_OUTLIER_SECONDS:
+            continue
+        neighbors = [fixed[i - 1]] if i > 0 else []
+        if i + 1 < len(fixed):
+            neighbors.append(fixed[i + 1])
+        for neighbor in neighbors:
+            if (
+                (neighbor.end_time - neighbor.start_time) > MAX_OCTAVE_OUTLIER_SECONDS
+                and neighbor.semitone_offset % 12 == cur.semitone_offset % 12
+                and abs(neighbor.semitone_offset - cur.semitone_offset) == 12
+            ):
+                fixed[i] = RawNote(cur.start_time, cur.end_time, neighbor.semitone_offset)
+                break
+    return fixed
 
 
 def nearest_raga_note(semitone_offset: int, raga_notes: dict) -> tuple[int, str]:

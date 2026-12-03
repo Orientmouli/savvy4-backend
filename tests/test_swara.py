@@ -57,6 +57,29 @@ def test_name_notes_snaps_to_raga_when_known():
     assert all(n.swara in mohanam.notes.values() for n in named)
 
 
+def test_segment_raw_notes_corrects_brief_octave_outlier():
+    # A long Sa run, a brief burst an octave down (pYIN locking onto a
+    # subharmonic - short-lived, but past the single-frame-jitter filter),
+    # then back to the same Sa. Should read as one held Sa note, not three
+    # notes with a spurious octave jump in the middle.
+    offsets = [0] * 10 + [-12] * 3 + [0] * 10
+    track, tonic = make_track(offsets)
+    notes = segment_raw_notes(track, tonic)
+    assert len(notes) == 1
+    assert notes[0].semitone_offset == 0
+
+
+def test_segment_raw_notes_keeps_a_sustained_octave_change():
+    # A long run genuinely an octave apart (e.g. a real register shift)
+    # should NOT be corrected away - only brief outliers are.
+    offsets = [0] * 10 + [-12] * 10
+    track, tonic = make_track(offsets)
+    notes = segment_raw_notes(track, tonic)
+    assert len(notes) == 2
+    assert notes[0].semitone_offset == 0
+    assert notes[1].semitone_offset == -12
+
+
 def test_name_notes_falls_back_to_generic_labels_without_raga():
     track, tonic = make_track([0] * 10, hop=0.05)
     raw = segment_raw_notes(track, tonic)
