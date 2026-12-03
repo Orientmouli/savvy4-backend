@@ -13,4 +13,8 @@ soundfile>=0.14
 # on the deployed backend for real cinema-song mixes to work well.
 demucs>=4.0.1; python_version >= "3.9"
 
+# Word-start-time (not word text) transcription for lyric-sync timing.
+# Heavy for the same reason as Demucs above - optional in local dev/test.
+openai-whisper>=20240930
+
 pytest>=9.0

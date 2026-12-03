@@ -83,3 +83,26 @@ def test_debug_separate_job_returns_audio():
     assert resp is not None
     assert resp.headers["content-type"] == "audio/wav"
     assert len(resp.content) > 0
+
+
+def test_debug_transcribe_job_returns_timing_only():
+    wav = _synthetic_wav_bytes()
+    create_resp = client.post("/debug/transcribe", files={"file": ("clip.wav", wav, "audio/wav")})
+    assert create_resp.status_code == 200
+    job_id = create_resp.json()["job_id"]
+
+    body = None
+    for _ in range(40):
+        status_resp = client.get(f"/debug/transcribe/{job_id}")
+        assert status_resp.status_code == 200
+        body = status_resp.json()
+        if body["status"] in ("done", "failed"):
+            break
+        time.sleep(0.25)
+
+    assert body is not None
+    assert body["status"] == "done", body
+    assert isinstance(body["word_start_beats"], list)
+    # Whichever words it finds (or none, e.g. without whisper installed
+    # locally), the response must never carry the recognized text itself.
+    assert "word" not in body and "text" not in body and "words" not in body

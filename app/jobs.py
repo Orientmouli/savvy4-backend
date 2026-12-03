@@ -122,6 +122,98 @@ def get_separate_job(job_id: str) -> SeparateJob | None:
         return _separate_jobs.get(job_id)
 
 
+@dataclass
+class TranscribeJob:
+    """Diagnostic-only job: finds the beat positions where new sung
+    words start, using speech recognition on the isolated vocal track.
+    Deliberately keeps only timing, never the recognized text itself -
+    see app/audio/transcribe.py for why."""
+    id: str
+    status: str = "pending"  # pending | processing | done | failed
+    word_start_beats: list[float] | None = None
+    tempo_bpm: float | None = None
+    beats_per_cycle: int | None = None
+    error: str | None = None
+    created_at: float = field(default_factory=time.time)
+
+
+_transcribe_jobs: dict[str, TranscribeJob] = {}
+
+
+def _prune_old_transcribe_jobs() -> None:
+    cutoff = time.time() - _MAX_JOB_AGE_SECONDS
+    with _lock:
+        stale = [job_id for job_id, job in _transcribe_jobs.items() if job.created_at < cutoff]
+        for job_id in stale:
+            del _transcribe_jobs[job_id]
+
+
+def create_transcribe_job() -> TranscribeJob:
+    _prune_old_transcribe_jobs()
+    job = TranscribeJob(id=str(uuid.uuid4()))
+    with _lock:
+        _transcribe_jobs[job.id] = job
+    return job
+
+
+def get_transcribe_job(job_id: str) -> TranscribeJob | None:
+    with _lock:
+        return _transcribe_jobs.get(job_id)
+
+
+def run_transcribe_job(job_id: str, tmp_path: str) -> None:
+    """Runs isolate_melody() then word-start-time transcription on the
+    result, converting each word's start time to a beat position using
+    the same beat grid the main pipeline would use for a clip this
+    long, so the numbers line up with the swara sheet's line numbers."""
+    import librosa
+    import soundfile as sf
+
+    from app.audio.beat import seconds_to_beats, track_beats
+    from app.audio.decode import decode_to_wav
+    from app.audio.separation import isolate_melody
+    from app.audio.transcribe import word_start_times
+    from app.config import DEFAULT_BEATS_PER_CYCLE, MAX_CLIP_SECONDS
+
+    job = get_transcribe_job(job_id)
+    if job is None:
+        Path(tmp_path).unlink(missing_ok=True)
+        return
+
+    job.status = "processing"
+    vocal_path = None
+    try:
+        wav_path = decode_to_wav(tmp_path, MAX_CLIP_SECONDS)
+        try:
+            y, sr = librosa.load(wav_path, sr=None, mono=True)
+        finally:
+            Path(wav_path).unlink(missing_ok=True)
+
+        melody, msr, _ = isolate_melody(y, sr)
+        beat_grid = track_beats(melody, msr)
+
+        fd, vocal_path = tempfile.mkstemp(suffix=".wav")
+        os.close(fd)
+        sf.write(vocal_path, melody, msr)
+
+        starts = word_start_times(vocal_path)
+
+        job.word_start_beats = sorted(
+            round(seconds_to_beats(t, beat_grid.beat_times), 2) for t in starts
+        )
+        job.tempo_bpm = round(beat_grid.tempo_bpm, 1)
+        job.beats_per_cycle = DEFAULT_BEATS_PER_CYCLE
+        job.status = "done"
+    except Exception:
+        logger.exception("Transcribe-debug job %s failed", job_id)
+        job.error = "Could not transcribe this clip's audio."
+        job.status = "failed"
+    finally:
+        if vocal_path:
+            Path(vocal_path).unlink(missing_ok=True)
+        Path(tmp_path).unlink(missing_ok=True)
+
+
 def run_separate_job(job_id: str, tmp_path: str) -> None:
     """Runs just isolate_melody() and writes the result to a WAV file for
     the job to serve - same decode/separate steps analyze_clip uses, with

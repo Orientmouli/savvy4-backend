@@ -11,10 +11,13 @@ from app.audio.pipeline import analyze_clip
 from app.jobs import (
     create_job,
     create_separate_job,
+    create_transcribe_job,
     get_job,
     get_separate_job,
+    get_transcribe_job,
     run_analyze_job,
     run_separate_job,
+    run_transcribe_job,
 )
 from app.network.audd import identify_song
 from app.response import build_analyze_response
@@ -110,3 +113,33 @@ async def get_separate_debug_job(job_id: str):
     if job.status == "done":
         return FileResponse(job.output_path, media_type="audio/wav", filename="separated_melody.wav")
     return {"status": job.status, "used_demucs": job.used_demucs, "error": job.error}
+
+
+@app.post("/debug/transcribe")
+async def create_transcribe_debug_job(file: UploadFile = File(...)):
+    """Diagnostic-only: finds the beat positions where new sung words
+    start, using speech recognition on the isolated vocal. Returns ONLY
+    timing (word_start_beats) - never the recognized words themselves,
+    since this backend has no license to redistribute song lyrics."""
+    suffix = Path(file.filename or "clip.wav").suffix or ".wav"
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+        tmp.write(await file.read())
+        tmp_path = tmp.name
+
+    job = create_transcribe_job()
+    asyncio.create_task(run_in_threadpool(run_transcribe_job, job.id, tmp_path))
+    return {"job_id": job.id}
+
+
+@app.get("/debug/transcribe/{job_id}")
+async def get_transcribe_debug_job(job_id: str):
+    job = get_transcribe_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Unknown or expired job id")
+    return {
+        "status": job.status,
+        "word_start_beats": job.word_start_beats,
+        "tempo_bpm": job.tempo_bpm,
+        "beats_per_cycle": job.beats_per_cycle,
+        "error": job.error,
+    }
