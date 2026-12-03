@@ -58,9 +58,17 @@ def analyze_clip(file_path: str, song_title: str | None = None):
     if len(y) < sr * 1.5:
         warnings.append("Clip is very short - results may be unreliable. Aim for 10-15 seconds.")
 
-    melody, msr = isolate_melody(y, sr)
+    melody, msr, used_demucs = isolate_melody(y, sr)
     if msr != sr:
         melody = librosa.resample(melody, orig_sr=msr, target_sr=sr)
+
+    if not used_demucs:
+        warnings.append(
+            "Demucs (real vocal/melody isolation) is not available on this "
+            "server - falling back to a crude band-pass filter. On a full "
+            "polyphonic song this makes pitch, raga, and note results much "
+            "less reliable until Demucs is installed."
+        )
 
     # Demucs is trained on clean studio mixes, not noisy re-recordings (a
     # phone mic held up to a speaker: room reverb, speaker coloration,

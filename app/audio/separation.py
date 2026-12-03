@@ -80,10 +80,13 @@ def _separate_chunk_subprocess(chunk: np.ndarray, samplerate: int) -> np.ndarray
                 os.remove(p)
 
 
-def isolate_melody(y: np.ndarray, sr: int) -> tuple[np.ndarray, int]:
-    """Returns (mono_signal, sample_rate) of the isolated lead
-    vocal/melody line, or a best-effort fallback if Demucs isn't
-    available."""
+def isolate_melody(y: np.ndarray, sr: int) -> tuple[np.ndarray, int, bool]:
+    """Returns (mono_signal, sample_rate, used_demucs) of the isolated
+    lead vocal/melody line, or a best-effort fallback if Demucs isn't
+    available. used_demucs lets the caller warn the client when results
+    come from the crude fallback instead of real separation - previously
+    that distinction only reached a server-side log line, so a client
+    had no way to know why a real polyphonic song came out noisy."""
     if _check_demucs():
         import librosa
 
@@ -104,9 +107,9 @@ def isolate_melody(y: np.ndarray, sr: int) -> tuple[np.ndarray, int]:
             melody_chunks.append(_separate_chunk_subprocess(chunk, samplerate))
 
         melody = np.concatenate(melody_chunks) if melody_chunks else np.zeros(0, dtype=np.float32)
-        return melody, samplerate
+        return melody, samplerate, True
 
-    return _fallback_filter(y, sr), sr
+    return _fallback_filter(y, sr), sr, False
 
 
 def _fallback_filter(y: np.ndarray, sr: int) -> np.ndarray:
