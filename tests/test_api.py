@@ -63,3 +63,23 @@ def test_job_based_analyze_runs_to_completion():
 def test_unknown_job_id_returns_404():
     resp = client.get("/jobs/analyze/not-a-real-job-id")
     assert resp.status_code == 404
+
+
+def test_debug_separate_job_returns_audio():
+    wav = _synthetic_wav_bytes()
+    create_resp = client.post("/debug/separate", files={"file": ("clip.wav", wav, "audio/wav")})
+    assert create_resp.status_code == 200
+    job_id = create_resp.json()["job_id"]
+
+    resp = None
+    for _ in range(40):
+        resp = client.get(f"/debug/separate/{job_id}")
+        assert resp.status_code == 200
+        if resp.headers.get("content-type") == "audio/wav":
+            break
+        assert resp.json()["status"] in ("pending", "processing")
+        time.sleep(0.25)
+
+    assert resp is not None
+    assert resp.headers["content-type"] == "audio/wav"
+    assert len(resp.content) > 0

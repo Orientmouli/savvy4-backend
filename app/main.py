@@ -5,9 +5,17 @@ from pathlib import Path
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import FileResponse
 
 from app.audio.pipeline import analyze_clip
-from app.jobs import create_job, get_job, run_analyze_job
+from app.jobs import (
+    create_job,
+    create_separate_job,
+    get_job,
+    get_separate_job,
+    run_analyze_job,
+    run_separate_job,
+)
 from app.network.audd import identify_song
 from app.response import build_analyze_response
 from app.schema import AnalyzeResponse, JobCreatedOut, JobStatusOut
@@ -76,3 +84,29 @@ async def get_analyze_job(job_id: str):
     if job is None:
         raise HTTPException(status_code=404, detail="Unknown or expired job id")
     return JobStatusOut(status=job.status, result=job.result, error=job.error)
+
+
+@app.post("/debug/separate")
+async def create_separate_debug_job(file: UploadFile = File(...)):
+    """Diagnostic-only: runs just the melody-isolation step (Demucs or
+    the crude fallback) and returns the raw isolated audio, so a genuine
+    separation-quality problem can be told apart from a pitch-tracking
+    bug further down the pipeline by actually listening to it."""
+    suffix = Path(file.filename or "clip.wav").suffix or ".wav"
+    with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
+        tmp.write(await file.read())
+        tmp_path = tmp.name
+
+    job = create_separate_job()
+    asyncio.create_task(run_in_threadpool(run_separate_job, job.id, tmp_path))
+    return {"job_id": job.id}
+
+
+@app.get("/debug/separate/{job_id}")
+async def get_separate_debug_job(job_id: str):
+    job = get_separate_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="Unknown or expired job id")
+    if job.status == "done":
+        return FileResponse(job.output_path, media_type="audio/wav", filename="separated_melody.wav")
+    return {"status": job.status, "used_demucs": job.used_demucs, "error": job.error}

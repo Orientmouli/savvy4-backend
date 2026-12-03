@@ -7,6 +7,8 @@ hour so memory doesn't grow unbounded across a long-running process.
 """
 
 import logging
+import os
+import tempfile
 import threading
 import time
 import uuid
@@ -75,6 +77,86 @@ def run_analyze_job(job_id: str, tmp_path: str) -> None:
     except Exception:
         logger.exception("Job %s failed", job_id)
         job.error = "Could not analyze this clip's audio."
+        job.status = "failed"
+    finally:
+        Path(tmp_path).unlink(missing_ok=True)
+
+
+@dataclass
+class SeparateJob:
+    """Diagnostic-only job: runs just the melody-isolation step and keeps
+    the resulting audio around to be downloaded and listened to, so a
+    real separation-quality problem can be told apart from a pitch-
+    tracking bug further down the pipeline."""
+    id: str
+    status: str = "pending"  # pending | processing | done | failed
+    output_path: str | None = None
+    used_demucs: bool | None = None
+    error: str | None = None
+    created_at: float = field(default_factory=time.time)
+
+
+_separate_jobs: dict[str, SeparateJob] = {}
+
+
+def _prune_old_separate_jobs() -> None:
+    cutoff = time.time() - _MAX_JOB_AGE_SECONDS
+    with _lock:
+        stale = [job_id for job_id, job in _separate_jobs.items() if job.created_at < cutoff]
+        for job_id in stale:
+            job = _separate_jobs.pop(job_id)
+            if job.output_path:
+                Path(job.output_path).unlink(missing_ok=True)
+
+
+def create_separate_job() -> SeparateJob:
+    _prune_old_separate_jobs()
+    job = SeparateJob(id=str(uuid.uuid4()))
+    with _lock:
+        _separate_jobs[job.id] = job
+    return job
+
+
+def get_separate_job(job_id: str) -> SeparateJob | None:
+    with _lock:
+        return _separate_jobs.get(job_id)
+
+
+def run_separate_job(job_id: str, tmp_path: str) -> None:
+    """Runs just isolate_melody() and writes the result to a WAV file for
+    the job to serve - same decode/separate steps analyze_clip uses, with
+    everything downstream of separation skipped."""
+    import librosa
+    import soundfile as sf
+
+    from app.audio.decode import decode_to_wav
+    from app.audio.separation import isolate_melody
+    from app.config import MAX_CLIP_SECONDS
+
+    job = get_separate_job(job_id)
+    if job is None:
+        Path(tmp_path).unlink(missing_ok=True)
+        return
+
+    job.status = "processing"
+    try:
+        wav_path = decode_to_wav(tmp_path, MAX_CLIP_SECONDS)
+        try:
+            y, sr = librosa.load(wav_path, sr=None, mono=True)
+        finally:
+            Path(wav_path).unlink(missing_ok=True)
+
+        melody, msr, used_demucs = isolate_melody(y, sr)
+        fd, out_path = tempfile.mkstemp(suffix=".wav")
+        os.close(fd)
+        sf.write(out_path, melody, msr)
+
+        job.output_path = out_path
+        job.used_demucs = used_demucs
+        job.status = "done"
+    except Exception:
+        logger.exception("Separate-debug job %s failed", job_id)
+        job.error = "Could not separate this clip's audio."
         job.status = "failed"
     finally:
         Path(tmp_path).unlink(missing_ok=True)
