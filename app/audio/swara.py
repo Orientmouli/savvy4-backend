@@ -16,6 +16,7 @@ Two-pass approach:
 from dataclasses import dataclass
 
 import numpy as np
+from scipy.ndimage import median_filter
 
 from app.audio.beat import seconds_to_beats
 from app.audio.pitch import PitchTrack
@@ -50,6 +51,9 @@ def segment_raw_notes(track: PitchTrack, tonic_freq: float) -> list[RawNote]:
     offsets = np.full(len(track.f0), np.nan)
     voiced_idx = np.where(track.voiced)[0]
     offsets[voiced_idx] = _freq_to_semitone_offset(track.f0[voiced_idx], tonic_freq)
+
+    frame_seconds = float(track.times[1] - track.times[0]) if len(track.times) > 1 else 0.0
+    offsets = _fold_octave_drift(offsets, frame_seconds)
     rounded = np.round(offsets)
 
     notes: list[RawNote] = []
@@ -93,20 +97,7 @@ def segment_raw_notes(track: PitchTrack, tonic_freq: float) -> list[RawNote]:
     # MIN_NOTE_SECONDS filter above *without* leaving a note behind, which
     # otherwise splits one genuine held note into two adjacent notes of
     # the same pitch with a tiny silent gap between them. Re-merge those.
-    rejoined = _rejoin_adjacent_same_pitch(merged)
-
-    # pYIN occasionally locks onto a harmonic/subharmonic for a short
-    # burst (most often right near its fmin floor) and reports a note a
-    # full octave away from the real pitch before snapping back - a
-    # genuine melodic register change holds for much longer than that.
-    # On a real polyphonic film-song mix (even after Demucs separation,
-    # which is never perfect) this was producing swara sheets with
-    # implausible octave jumps on nearly a third of all note-to-note
-    # transitions. Fold short-lived octave outliers back into whichever
-    # longer neighbour they actually belong to, then re-merge anything
-    # that collapses into an identical adjacent note as a result.
-    corrected = _correct_octave_outliers(rejoined)
-    return _rejoin_adjacent_same_pitch(corrected)
+    return _rejoin_adjacent_same_pitch(merged)
 
 
 def _rejoin_adjacent_same_pitch(notes: list[RawNote]) -> list[RawNote]:
@@ -124,37 +115,58 @@ def _rejoin_adjacent_same_pitch(notes: list[RawNote]) -> list[RawNote]:
     return rejoined
 
 
-# Above this duration, a note is treated as a real, deliberately-held
-# pitch rather than a tracker glitch - even one spanning a brief octave
-# excursion wouldn't get "corrected" away.
-MAX_OCTAVE_OUTLIER_SECONDS = 0.4
+# Needs to be several times longer than the wrong-octave passages this
+# is meant to catch (measured up to ~1s on a real song), or the glitch
+# itself can dominate the window's median instead of being outvoted by
+# the surrounding correct-register context. Still short enough that a
+# genuine, deliberate multi-second register shift in the melody survives.
+OCTAVE_DRIFT_WINDOW_SECONDS = 3.0
 
 
-def _correct_octave_outliers(notes: list[RawNote]) -> list[RawNote]:
-    """Snaps a short note's octave to match a longer neighbour's when the
-    two share a pitch class (same swara) exactly one octave apart - the
-    textbook signature of a pitch-tracker octave error, as opposed to a
-    real register change, which doesn't un-happen a few hundred ms later."""
-    if len(notes) < 2:
-        return notes
+def _fold_octave_drift(offsets: np.ndarray, frame_seconds: float) -> np.ndarray:
+    """pYIN occasionally locks onto a harmonic/subharmonic for a short
+    passage (most often right near its fmin floor) and reports several
+    consecutive notes a full octave (or two) away from the melody's real
+    register before recovering - not a single bad frame (already merged
+    away above), but a genuine short run of distinct notes, so a
+    same-neighbour pitch-class check can't catch it: its neighbours
+    within the run are also wrong.
 
-    fixed = list(notes)
-    for i, cur in enumerate(fixed):
-        duration = cur.end_time - cur.start_time
-        if duration > MAX_OCTAVE_OUTLIER_SECONDS:
+    Folds each voiced frame by whichever multiple of 12 semitones brings
+    it closest to a long-window median of the surrounding track, which
+    tracks the melody's actual register without being fooled by an
+    excursion much shorter than the window. Only the octave component is
+    touched - genuine in-register melodic movement, including fast
+    gamakas, lands within +/-6 semitones of the local median and is left
+    exactly as detected."""
+    if frame_seconds <= 0:
+        return offsets
+
+    window = int(round(OCTAVE_DRIFT_WINDOW_SECONDS / frame_seconds))
+    window = max(3, window | 1)  # odd, so the window is centered
+
+    folded = offsets.copy()
+    n = len(offsets)
+    i = 0
+    while i < n:
+        if np.isnan(offsets[i]):
+            i += 1
             continue
-        neighbors = [fixed[i - 1]] if i > 0 else []
-        if i + 1 < len(fixed):
-            neighbors.append(fixed[i + 1])
-        for neighbor in neighbors:
-            if (
-                (neighbor.end_time - neighbor.start_time) > MAX_OCTAVE_OUTLIER_SECONDS
-                and neighbor.semitone_offset % 12 == cur.semitone_offset % 12
-                and abs(neighbor.semitone_offset - cur.semitone_offset) == 12
-            ):
-                fixed[i] = RawNote(cur.start_time, cur.end_time, neighbor.semitone_offset)
-                break
-    return fixed
+        j = i
+        while j < n and not np.isnan(offsets[j]):
+            j += 1
+        run = offsets[i:j]
+        # A voiced run shorter than the window has no long-term trend to
+        # speak of - its own median is the best available reference.
+        reference = (
+            median_filter(run, size=window, mode="nearest")
+            if len(run) >= window
+            else np.full(len(run), np.median(run))
+        )
+        k = np.round((run - reference) / 12.0)
+        folded[i:j] = run - 12 * k
+        i = j
+    return folded
 
 
 def nearest_raga_note(semitone_offset: int, raga_notes: dict) -> tuple[int, str]:

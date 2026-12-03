@@ -80,6 +80,31 @@ def test_segment_raw_notes_keeps_a_sustained_octave_change():
     assert notes[1].semitone_offset == -12
 
 
+def test_segment_raw_notes_folds_a_multi_note_octave_drift_run():
+    # The failure mode actually seen on a real song: a short passage of
+    # SEVERAL different notes all reported a full octave low (not one
+    # repeated pitch), surrounded by a long, stable melodic phrase in the
+    # normal register. A same-neighbour pitch-class check can't catch
+    # this (the notes inside the bad run don't match each other either),
+    # but it should still all fold back into the normal register.
+    phrase = [0, 2, 4, 7, 4, 2, 0]
+    stable = phrase * 4  # ~2.8s of normal-register context on each side
+    drifted_run = [o - 12 for o in [0, 2, 4]]  # same notes, an octave low
+    offsets = []
+    for o in stable:
+        offsets += [o] * 5
+    for o in drifted_run:
+        offsets += [o] * 5
+    for o in stable:
+        offsets += [o] * 5
+
+    track, tonic = make_track(offsets, hop=0.05)
+    notes = segment_raw_notes(track, tonic)
+    # Nothing should have landed a full octave (or more) below the
+    # established register.
+    assert all(n.semitone_offset > -9 for n in notes)
+
+
 def test_name_notes_falls_back_to_generic_labels_without_raga():
     track, tonic = make_track([0] * 10, hop=0.05)
     raw = segment_raw_notes(track, tonic)
